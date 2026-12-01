@@ -48,6 +48,18 @@ class InsufficientFunds(WalletError):
     code = "insufficient_funds"
 
 
+class BalanceLimitExceeded(WalletError):
+    status = 409
+    code = "balance_limit_exceeded"
+
+
+# ---- transient: nothing happened, nothing recorded, safe to retry ----
+
+class DatabaseBusy(WalletError):
+    status = 503
+    code = "database_busy"
+
+
 # ---- idempotency ----
 
 class IdempotencyConflict(WalletError):
@@ -87,4 +99,4 @@ class UnsupportedMediaType(WalletError):
 
 
 # Business outcomes that a stored idempotency record can replay.
-REPLAYABLE = {cls.code: cls for cls in (AccountNotFound, InsufficientFunds)}
+REPLAYABLE = {cls.code: cls for cls in (AccountNotFound, InsufficientFunds, BalanceLimitExceeded)}

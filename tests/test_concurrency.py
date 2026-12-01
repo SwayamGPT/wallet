@@ -56,7 +56,27 @@ class DeterministicConcurrencyTest(WalletTestCase):
                             self.wallet.transfer(src, dst, amount)
             return work
 
-        run_concurrently([make_worker(p) for p in plans])
+        # An observer reconciles continuously while the transfers run. Each
+        # check is one read transaction, so it must never see a half-applied
+        # transfer.
+        done = threading.Event()
+        observations = []
+
+        def observe():
+            while not done.is_set():
+                observations.append((self.wallet.reconcile(), self.wallet.total_balance()))
+
+        observer = threading.Thread(target=observe)
+        observer.start()
+        try:
+            run_concurrently([make_worker(p) for p in plans])
+        finally:
+            done.set()
+            observer.join()
+
+        self.assertGreater(len(observations), 0)
+        for mismatches, total in observations:
+            self.assertEqual((mismatches, total), ([], ACCOUNTS * INITIAL))
 
         self.assertEqual({a: self.balance(a) for a in accounts}, expected)
         self.assertEqual(self.wallet.total_balance(), ACCOUNTS * INITIAL)

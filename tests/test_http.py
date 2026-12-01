@@ -75,6 +75,21 @@ class EndpointTests(HttpTestCase):
         self.assertEqual((status, self.error_code(env)), (400, "same_account_transfer"))
         self.assertEqual(self.balance(a), 1_000)
 
+    def test_balance_limit_and_busy(self):
+        from wallet import MAX_BALANCE, Wallet
+        a = self.account()
+        with self.raw() as conn:
+            conn.execute("UPDATE accounts SET balance = ? WHERE id = ?", (MAX_BALANCE, a))
+        status, env = self.call("POST", f"/accounts/{a}/deposit", {"amount": 1})
+        self.assertEqual((status, self.error_code(env)), (409, "balance_limit_exceeded"))
+
+        self.server.wallet = Wallet(self.db_path, busy_timeout=0.1)
+        with self.raw() as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            status, env, headers = self.request("POST", f"/accounts/{a}/deposit", {"amount": 1})
+            blocker.execute("ROLLBACK")
+        self.assertEqual((status, self.error_code(env), headers["Retry-After"]), (503, "database_busy", "1"))
+
     def test_idempotency_over_http(self):
         a, b = self.account(10_000), self.account()
         key = {"Idempotency-Key": "http-1"}

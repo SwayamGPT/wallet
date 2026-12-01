@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 from .errors import (
+    DatabaseBusy,
     InvalidRequest,
     LengthRequired,
     MethodNotAllowed,
@@ -88,6 +89,8 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = err.status, {"success": False, "error": err.to_dict()}
             if isinstance(err, MethodNotAllowed):
                 extra_headers["Allow"] = ", ".join(err.allowed)
+            if isinstance(err, DatabaseBusy):
+                extra_headers["Retry-After"] = "1"
             # The body may not have been read; don't reuse the connection.
             self.close_connection = True
         except Exception:

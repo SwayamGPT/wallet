@@ -1,10 +1,13 @@
 import sqlite3
+import threading
 import uuid
 
-from wallet import MAX_AMOUNT, Wallet
+from wallet import MAX_AMOUNT, MAX_BALANCE, Wallet
 from wallet.database import savepoint
 from wallet.errors import (
     AccountNotFound,
+    BalanceLimitExceeded,
+    DatabaseBusy,
     IdempotencyConflict,
     InsufficientFunds,
     InvalidAccountId,
@@ -13,7 +16,7 @@ from wallet.errors import (
     SameAccountTransfer,
 )
 
-from .helpers import WalletTestCase
+from .helpers import WalletTestCase, run_concurrently
 
 
 class CoreTests(WalletTestCase):
@@ -104,6 +107,33 @@ class ValidationTests(WalletTestCase):
         self.assertEqual(self.balance(a), 0)
 
 
+class BalanceLimitTests(WalletTestCase):
+    def near_limit(self, headroom):
+        account_id = self.account()
+        with self.raw() as conn:  # faster than 1,000 max-size deposits
+            conn.execute("UPDATE accounts SET balance = ? WHERE id = ?", (MAX_BALANCE - headroom, account_id))
+        return account_id
+
+    def test_deposit_that_would_exceed_the_limit_is_refused(self):
+        a = self.near_limit(100)
+        self.wallet.deposit(a, 100)  # exactly at the limit is fine
+        with self.assertRaises(BalanceLimitExceeded):
+            self.wallet.deposit(a, 1, idempotency_key="lim")
+        self.assertEqual(self.balance(a), MAX_BALANCE)
+        with self.assertRaises(BalanceLimitExceeded):  # recorded, replayed
+            self.wallet.deposit(a, 1, idempotency_key="lim")
+
+    def test_refused_credit_undoes_the_debit(self):
+        # The debit succeeds, then the credit is refused: the savepoint must
+        # roll the debit back, or money would vanish.
+        sender, recipient = self.account(5_000), self.near_limit(100)
+        with self.assertRaises(BalanceLimitExceeded):
+            self.wallet.transfer(sender, recipient, 101)
+        self.assertEqual(self.balance(sender), 5_000)
+        self.assertEqual(self.balance(recipient), MAX_BALANCE - 100)
+        self.assertEqual(self.ledger_count("transfer"), 0)
+
+
 class IdempotencyTests(WalletTestCase):
     def test_same_key_same_request_executes_once(self):
         a, b = self.account(10_000), self.account()
@@ -181,6 +211,27 @@ class LedgerTests(WalletTestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute("DELETE FROM ledger")
 
+    def test_accounts_cannot_be_deleted_or_renamed(self):
+        a = self.account()  # no ledger history, so foreign keys alone wouldn't stop a delete
+        with self.raw() as conn:
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("DELETE FROM accounts WHERE id = ?", (a,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("UPDATE accounts SET id = ? WHERE id = ?", (str(uuid.uuid4()), a))
+        self.assertEqual(self.balance(a), 0)
+
+    def test_integer_overflow_is_rejected_at_the_database_boundary(self):
+        a = self.account(1)
+        with self.raw() as conn:
+            # 1 + (2^63 - 1) overflows; SQLite would store it as REAL.
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("UPDATE accounts SET balance = balance + 9223372036854775807 WHERE id = ?", (a,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("UPDATE accounts SET balance = ? WHERE id = ?", (MAX_BALANCE + 1, a))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO ledger (kind, to_id, amount) VALUES ('deposit', ?, ?)", (a, MAX_AMOUNT + 1))
+        self.assertEqual(self.balance(a), 1)
+
     def test_schema_rejects_malformed_rows(self):
         a, b = self.account(), self.account()
         with self.raw() as conn:
@@ -228,6 +279,25 @@ class TransactionBoundaryTests(WalletTestCase):
                     raise ValueError
         self.assertEqual(self.balance(a), 10)
 
+    def test_savepoint_names_are_validated(self):
+        with self.wallet.db.transaction() as conn:
+            with self.assertRaises(ValueError):
+                with savepoint(conn, "x; DROP TABLE accounts"):
+                    pass
+
+    def test_busy_timeout_is_a_clean_retryable_error(self):
+        impatient = Wallet(self.db_path, busy_timeout=0.1)
+        a = self.account(1_000)
+        with self.raw() as blocker:
+            blocker.execute("BEGIN IMMEDIATE")  # hold the write lock
+            with self.assertRaises(DatabaseBusy):
+                impatient.deposit(a, 500, idempotency_key="busy")
+            blocker.execute("ROLLBACK")
+        self.assertEqual(self.balance(a), 1_000)
+        # Nothing was recorded under the key, so the retry executes.
+        impatient.deposit(a, 500, idempotency_key="busy")
+        self.assertEqual(self.balance(a), 1_500)
+
 
 class PersistenceTests(WalletTestCase):
     def test_data_survives_restart(self):
@@ -240,6 +310,12 @@ class PersistenceTests(WalletTestCase):
         reopened.transfer(a, b, 1_234, idempotency_key="p1")  # the key is remembered too
         self.assertEqual(reopened.get_account(b)["balance"], 1_234)
         self.assertEqual(reopened.reconcile(), [])
+
+    def test_concurrent_first_start_initialises_once(self):
+        fresh = self.db_path + ".fresh"
+        run_concurrently([lambda: Wallet(fresh)] * 8)
+        with sqlite3.connect(fresh) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_refuses_a_database_from_an_older_schema(self):
         with self.raw() as conn:

@@ -9,7 +9,8 @@ Each deposit or transfer is one database transaction:
       idempotency lookup      -> replay the stored outcome if the key was seen
       SAVEPOINT
         checks + balance updates + ledger row
-      on a business refusal: ROLLBACK TO SAVEPOINT (no money moved)
+      on a business refusal: ROLLBACK TO SAVEPOINT (undoes any partial
+        writes, e.g. a debit made before the credit was refused)
       record the outcome under the idempotency key
     COMMIT                    (outcome and its effects become durable together)
 """
@@ -18,10 +19,11 @@ import hashlib
 import json
 import uuid
 
-from .database import Database, savepoint
+from .database import MAX_AMOUNT, MAX_BALANCE, Database, savepoint
 from .errors import (
     REPLAYABLE,
     AccountNotFound,
+    BalanceLimitExceeded,
     IdempotencyConflict,
     InsufficientFunds,
     InvalidAccountId,
@@ -30,8 +32,6 @@ from .errors import (
     SameAccountTransfer,
 )
 
-# ₹1,000 crore per operation. Keeps every sum far from SQLite's 64-bit limit.
-MAX_AMOUNT = 10**12
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
 
@@ -83,8 +83,8 @@ def request_hash(request):
 # ---- the wallet -------------------------------------------------------------
 
 class Wallet:
-    def __init__(self, db_path="wallet.db"):
-        self.db = Database(db_path)
+    def __init__(self, db_path="wallet.db", busy_timeout=30.0):
+        self.db = Database(db_path, busy_timeout=busy_timeout)
 
     # reads
 
@@ -142,9 +142,7 @@ class Wallet:
 
         def apply(conn):
             self._require_account(conn, account_id)
-            conn.execute(
-                "UPDATE accounts SET balance = balance + ? WHERE id = ?", (amount, account_id)
-            )
+            self._credit(conn, account_id, amount)
             transaction_id = conn.execute(
                 "INSERT INTO ledger (kind, to_id, amount) VALUES ('deposit', ?, ?)",
                 (account_id, amount),
@@ -178,7 +176,8 @@ class Wallet:
             ).rowcount
             if debited != 1:
                 raise InsufficientFunds("insufficient balance for this transfer")
-            conn.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", (amount, to_id))
+            # May refuse after the debit; the savepoint then undoes the debit.
+            self._credit(conn, to_id, amount)
             transaction_id = conn.execute(
                 "INSERT INTO ledger (kind, from_id, to_id, amount) VALUES ('transfer', ?, ?, ?)",
                 (from_id, to_id, amount),
@@ -235,6 +234,16 @@ class Wallet:
                 )
         # Committed. Only now report the outcome.
         return _unwrap(status, body)
+
+    @staticmethod
+    def _credit(conn, account_id, amount):
+        # Conditional, like the debit: refuse rather than exceed the limit.
+        credited = conn.execute(
+            "UPDATE accounts SET balance = balance + ? WHERE id = ? AND balance <= ?",
+            (amount, account_id, MAX_BALANCE - amount),
+        ).rowcount
+        if credited != 1:
+            raise BalanceLimitExceeded(f"account balance would exceed {MAX_BALANCE} paise")
 
     @staticmethod
     def _require_account(conn, account_id):
