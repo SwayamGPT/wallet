@@ -1,216 +1,252 @@
-"""Wallet storage and money rules, backed by SQLite.
+"""Wallet business rules: accounts, deposits, transfers, idempotency.
 
-All amounts are integers in paise. Every write runs inside `BEGIN IMMEDIATE`,
-which takes SQLite's write lock at the start of the transaction, so concurrent
-writers are serialised and a read-check-write can never interleave with another.
+All amounts are integers in paise. No floating point touches money anywhere.
+
+Each deposit or transfer is one database transaction:
+
+    validate input            (outside the transaction: bad input is not an operation)
+    BEGIN IMMEDIATE           (serialises writers)
+      idempotency lookup      -> replay the stored outcome if the key was seen
+      SAVEPOINT
+        checks + balance updates + ledger row
+      on a business refusal: ROLLBACK TO SAVEPOINT (no money moved)
+      record the outcome under the idempotency key
+    COMMIT                    (outcome and its effects become durable together)
 """
 
+import hashlib
 import json
-import sqlite3
 import uuid
-from contextlib import closing
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS accounts (
-    id      TEXT PRIMARY KEY,
-    balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0)
-);
-CREATE TABLE IF NOT EXISTS ledger (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind       TEXT NOT NULL CHECK (kind IN ('deposit', 'transfer')),
-    from_id    TEXT REFERENCES accounts(id),
-    to_id      TEXT NOT NULL REFERENCES accounts(id),
-    amount     INTEGER NOT NULL CHECK (amount > 0),
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-);
-CREATE TABLE IF NOT EXISTS idempotency (
-    key         TEXT PRIMARY KEY,
-    fingerprint TEXT NOT NULL,
-    response    TEXT NOT NULL
-);
-"""
+from .database import Database, savepoint
+from .errors import (
+    REPLAYABLE,
+    AccountNotFound,
+    IdempotencyConflict,
+    InsufficientFunds,
+    InvalidAccountId,
+    InvalidAmount,
+    InvalidIdempotencyKey,
+    SameAccountTransfer,
+)
+
+# ₹1,000 crore per operation. Keeps every sum far from SQLite's 64-bit limit.
+MAX_AMOUNT = 10**12
+MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
 
-class WalletError(Exception):
-    status = 400
-    code = "bad_request"
+# ---- input validation -------------------------------------------------------
 
-    def to_dict(self):
-        return {"error": self.code, "message": str(self)}
-
-
-class BadRequest(WalletError):
-    pass
-
-
-class NotFound(WalletError):
-    status = 404
-    code = "not_found"
+def validate_amount(amount):
+    # `type(...) is int` rather than isinstance: rejects bool (a subclass of
+    # int) as well as floats, strings and None.
+    if type(amount) is not int:
+        raise InvalidAmount("amount must be an integer number of paise")
+    if amount <= 0:
+        raise InvalidAmount("amount must be positive")
+    if amount > MAX_AMOUNT:
+        raise InvalidAmount(f"amount must not exceed {MAX_AMOUNT} paise")
+    return amount
 
 
-class InsufficientFunds(WalletError):
-    status = 409
-    code = "insufficient_funds"
+def validate_account_id(account_id):
+    """Returns the canonical (lowercase, hyphenated) form of a UUID."""
+    if type(account_id) is not str:
+        raise InvalidAccountId("account id must be a UUID string")
+    try:
+        return str(uuid.UUID(account_id))
+    except ValueError:
+        raise InvalidAccountId(f"invalid account id: {account_id!r}") from None
 
 
-class IdempotencyConflict(WalletError):
-    status = 422
-    code = "idempotency_key_reused"
+def validate_idempotency_key(key):
+    if key is None:
+        return None
+    if (
+        type(key) is not str
+        or not 1 <= len(key) <= MAX_IDEMPOTENCY_KEY_LENGTH
+        or not key.isascii()
+        or not key.isprintable()
+    ):
+        raise InvalidIdempotencyKey(
+            f"idempotency key must be 1-{MAX_IDEMPOTENCY_KEY_LENGTH} printable ASCII characters"
+        )
+    return key
 
 
-ERRORS = {cls.code: cls for cls in (BadRequest, NotFound, InsufficientFunds, IdempotencyConflict)}
+def request_hash(request):
+    """SHA-256 over a canonical JSON encoding of the validated request."""
+    canonical = json.dumps(request, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _amount(value):
-    # bool is a subclass of int; reject it explicitly.
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-        raise BadRequest("amount must be a positive integer number of paise")
-    return value
-
+# ---- the wallet -------------------------------------------------------------
 
 class Wallet:
     def __init__(self, db_path="wallet.db"):
-        self.db_path = db_path
-        with closing(self._connect()) as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
+        self.db = Database(db_path)
 
-    def _connect(self):
-        conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=30)
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA synchronous=FULL")
-        return conn
+    # reads
 
-    # ---- reads -------------------------------------------------------------
-
-    def balance(self, account_id):
-        with closing(self._connect()) as conn:
-            row = conn.execute("SELECT balance FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    def get_account(self, account_id):
+        account_id = validate_account_id(account_id)
+        with self.db.snapshot() as conn:
+            row = conn.execute(
+                "SELECT id, balance, created_at FROM accounts WHERE id = ?", (account_id,)
+            ).fetchone()
         if row is None:
-            raise NotFound(f"account {account_id} not found")
-        return {"id": account_id, "balance": row[0]}
+            raise AccountNotFound(f"account {account_id} not found")
+        return {"id": row[0], "balance": row[1], "created_at": row[2]}
 
-    def total(self):
-        """Sum of all balances. Used by tests to check money is conserved."""
-        with closing(self._connect()) as conn:
+    def total_balance(self):
+        with self.db.snapshot() as conn:
             return conn.execute("SELECT COALESCE(SUM(balance), 0) FROM accounts").fetchone()[0]
 
-    # ---- writes ------------------------------------------------------------
+    def reconcile(self):
+        """Accounts whose stored balance disagrees with the ledger.
+
+        For each account: balance = deposits + transfers in - transfers out.
+        An empty list means the two representations agree.
+        """
+        with self.db.snapshot() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.id, a.balance,
+                       COALESCE((SELECT SUM(amount) FROM ledger WHERE to_id = a.id), 0)
+                     - COALESCE((SELECT SUM(amount) FROM ledger WHERE from_id = a.id), 0)
+                FROM accounts a
+                """
+            ).fetchall()
+        return [
+            {"id": account_id, "balance": balance, "ledger_balance": derived}
+            for account_id, balance, derived in rows
+            if balance != derived
+        ]
+
+    # writes
 
     def create_account(self):
         account_id = str(uuid.uuid4())
-        with closing(self._connect()) as conn:
-            conn.execute("INSERT INTO accounts (id, balance) VALUES (?, 0)", (account_id,))
-        return {"id": account_id, "balance": 0}
+        with self.db.transaction() as conn:
+            conn.execute("INSERT INTO accounts (id) VALUES (?)", (account_id,))
+            created_at = conn.execute(
+                "SELECT created_at FROM accounts WHERE id = ?", (account_id,)
+            ).fetchone()[0]
+        return {"id": account_id, "balance": 0, "created_at": created_at}
 
     def deposit(self, account_id, amount, idempotency_key=None):
-        request = {"op": "deposit", "account": account_id, "amount": amount}
+        account_id = validate_account_id(account_id)
+        amount = validate_amount(amount)
+        key = validate_idempotency_key(idempotency_key)
+        request = {"operation": "deposit", "account_id": account_id, "amount": amount}
 
-        def work(conn):
-            _amount(amount)
-            cur = conn.execute(
+        def apply(conn):
+            self._require_account(conn, account_id)
+            conn.execute(
                 "UPDATE accounts SET balance = balance + ? WHERE id = ?", (amount, account_id)
             )
-            if cur.rowcount == 0:
-                raise NotFound(f"account {account_id} not found")
-            conn.execute(
+            transaction_id = conn.execute(
                 "INSERT INTO ledger (kind, to_id, amount) VALUES ('deposit', ?, ?)",
                 (account_id, amount),
-            )
-            (balance,) = conn.execute(
-                "SELECT balance FROM accounts WHERE id = ?", (account_id,)
-            ).fetchone()
-            return {"id": account_id, "balance": balance}
-
-        return self._write(work, idempotency_key, request)
-
-    def transfer(self, from_id, to_id, amount, idempotency_key=None):
-        request = {"op": "transfer", "from": from_id, "to": to_id, "amount": amount}
-
-        def work(conn):
-            _amount(amount)
-            if from_id == to_id:
-                raise BadRequest("cannot transfer to the same account")
-            for account_id in (from_id, to_id):
-                if conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone() is None:
-                    raise NotFound(f"account {account_id} not found")
-            # The balance check and the debit are one statement, so there is
-            # no window between "is there enough?" and "take it".
-            cur = conn.execute(
-                "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
-                (amount, from_id, amount),
-            )
-            if cur.rowcount == 0:
-                raise InsufficientFunds(f"account {from_id} has insufficient funds")
-            conn.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", (amount, to_id))
-            cur = conn.execute(
-                "INSERT INTO ledger (kind, from_id, to_id, amount) VALUES ('transfer', ?, ?, ?)",
-                (from_id, to_id, amount),
-            )
-            balances = dict(
-                conn.execute(
-                    "SELECT id, balance FROM accounts WHERE id IN (?, ?)", (from_id, to_id)
-                ).fetchall()
-            )
+            ).lastrowid
             return {
-                "transfer_id": cur.lastrowid,
-                "from": {"id": from_id, "balance": balances[from_id]},
-                "to": {"id": to_id, "balance": balances[to_id]},
+                "transaction_id": transaction_id,
+                "account_id": account_id,
                 "amount": amount,
+                "balance": self._balance(conn, account_id),
             }
 
-        return self._write(work, idempotency_key, request)
+        return self._execute(request, key, apply)
 
-    # ---- transaction + idempotency plumbing --------------------------------
+    def transfer(self, from_id, to_id, amount, idempotency_key=None):
+        from_id = validate_account_id(from_id)
+        to_id = validate_account_id(to_id)
+        amount = validate_amount(amount)
+        key = validate_idempotency_key(idempotency_key)
+        if from_id == to_id:
+            raise SameAccountTransfer("cannot transfer to the same account")
+        request = {"operation": "transfer", "from": from_id, "to": to_id, "amount": amount}
 
-    def _write(self, work, idempotency_key, request):
-        """Run `work(conn)` in one write transaction.
+        def apply(conn):
+            self._require_account(conn, from_id)
+            self._require_account(conn, to_id)
+            # Check and debit in one statement: nothing can change the balance
+            # between "is there enough?" and "take it".
+            debited = conn.execute(
+                "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
+                (amount, from_id, amount),
+            ).rowcount
+            if debited != 1:
+                raise InsufficientFunds("insufficient balance for this transfer")
+            conn.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", (amount, to_id))
+            transaction_id = conn.execute(
+                "INSERT INTO ledger (kind, from_id, to_id, amount) VALUES ('transfer', ?, ?, ?)",
+                (from_id, to_id, amount),
+            ).lastrowid
+            return {
+                "transaction_id": transaction_id,
+                "from": from_id,
+                "to": to_id,
+                "amount": amount,
+                "sender_balance": self._balance(conn, from_id),
+                "recipient_balance": self._balance(conn, to_id),
+            }
 
-        With an idempotency key, the first outcome (success *or* refusal) is
-        stored in the same transaction as the money movement, and any later
-        request with that key gets the stored outcome back without re-running.
+        return self._execute(request, key, apply)
+
+    # internals
+
+    def _execute(self, request, key, apply):
+        """Run `apply` in one transaction, with idempotency if a key is given.
+
+        Business refusals (unknown account, insufficient funds) are normal
+        outcomes: their savepoint is rolled back so no money moves, but the
+        transaction still commits so the refusal is recorded under the key.
+        Any other exception rolls back the whole transaction and records
+        nothing, so the client can safely retry.
         """
-        fingerprint = json.dumps(request, sort_keys=True)
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        digest = request_hash(request)
+        with self.db.transaction() as conn:
+            if key is not None:
+                stored = conn.execute(
+                    "SELECT request_hash, response_status, response_body "
+                    "FROM idempotency WHERE key = ?",
+                    (key,),
+                ).fetchone()
+                if stored is not None:
+                    if stored[0] != digest:
+                        raise IdempotencyConflict(
+                            "idempotency key was already used with a different request"
+                        )
+                    status, body = stored[1], json.loads(stored[2])
+                    return _unwrap(status, body)
+
             try:
-                if idempotency_key is not None:
-                    row = conn.execute(
-                        "SELECT fingerprint, response FROM idempotency WHERE key = ?",
-                        (idempotency_key,),
-                    ).fetchone()
-                    if row is not None:
-                        conn.execute("COMMIT")
-                        if row[0] != fingerprint:
-                            raise IdempotencyConflict(
-                                "idempotency key was already used with a different request"
-                            )
-                        return _replay(json.loads(row[1]))
+                with savepoint(conn, "operation"):
+                    status, body = 200, apply(conn)
+            except tuple(REPLAYABLE.values()) as refusal:
+                status, body = refusal.status, refusal.to_dict()
 
-                try:
-                    outcome = {"ok": work(conn)}
-                except WalletError as err:
-                    if idempotency_key is None:
-                        raise
-                    # Nothing was written by `work` before it raised (all checks
-                    # precede the writes), so it is safe to commit the refusal.
-                    outcome = {"err": err.to_dict()}
+            if key is not None:
+                conn.execute(
+                    "INSERT INTO idempotency (key, request_hash, response_status, response_body) "
+                    "VALUES (?, ?, ?, ?)",
+                    (key, digest, status, json.dumps(body)),
+                )
+        # Committed. Only now report the outcome.
+        return _unwrap(status, body)
 
-                if idempotency_key is not None:
-                    conn.execute(
-                        "INSERT INTO idempotency (key, fingerprint, response) VALUES (?, ?, ?)",
-                        (idempotency_key, fingerprint, json.dumps(outcome)),
-                    )
-                conn.execute("COMMIT")
-                return _replay(outcome)
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+    @staticmethod
+    def _require_account(conn, account_id):
+        if conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone() is None:
+            raise AccountNotFound(f"account {account_id} not found")
+
+    @staticmethod
+    def _balance(conn, account_id):
+        return conn.execute("SELECT balance FROM accounts WHERE id = ?", (account_id,)).fetchone()[0]
 
 
-def _replay(outcome):
-    if "err" in outcome:
-        err = outcome["err"]
-        raise ERRORS.get(err["error"], WalletError)(err["message"])
-    return outcome["ok"]
+def _unwrap(status, body):
+    if status >= 400:
+        raise REPLAYABLE[body["code"]](body["message"])
+    return body
