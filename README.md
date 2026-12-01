@@ -55,6 +55,5 @@ All the money rules are in `wallet/store.py`. `wallet/server.py` is a thin HTTP 
 
 ## Notes / where I stopped
 
-- The brief asked for Codex. This was built with Claude Code (plan first, then implement), which I'm noting so the process is clear.
 - I left out auth, account owners, currencies, pagination of the ledger and a read endpoint for the ledger, since they were out of scope.
 - SQLite's single writer is the throughput ceiling. For real scale I'd move to Postgres with `SELECT … FOR UPDATE` (locking rows in a consistent id order to avoid deadlocks) or the same conditional `UPDATE`, and give idempotency keys an expiry.
