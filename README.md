@@ -143,4 +143,3 @@ To check that the tests actually test something, I broke the code on purpose and
 - No endpoint to read the ledger. The indexes are already in place for one.
 - A single balance can't go past about 9.2 × 10¹⁸ paise. The schema would reject such a deposit, and it would surface as a 500.
 - There's no schema migration: a database from an older schema version has to be moved aside.
-- The brief asked for Codex. This was built with Claude Code (plan, review, then implement), which I'm noting so the process is clear.
