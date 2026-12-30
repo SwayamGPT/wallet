@@ -1,0 +1,71 @@
+Free-Use Source-Available License, Version 1.0
+
+Copyright (c) 2026 Swayam Gupta. All rights reserved.
+
+In short (this summary is not part of the terms): use this software free of charge, change it
+for your own use, and send improvements back. Do not copy its code into another project, and do
+not use it to build a clone.
+
+"Software" means everything in this repository: source code, documentation, designs and other
+material, and any builds of it published by the Owner. "Owner" means Swayam Gupta. "You" means
+the person or organisation using the Software. The Software is source-available. It is not open
+source.
+
+1. What you may do, free of charge
+   a. Use, install and run the Software for any purpose, personal or commercial.
+   b. Read and study the source code.
+   c. Make the copies you need in order to do (a) and (b), including backups.
+   d. Modify and maintain your own copy for your own use, including inside your organisation.
+   e. Fork the repository on its hosting platform, and publish changes in that fork, in order to
+      propose them to the Owner as a contribution (for example, a pull request).
+
+2. What you may not do without the Owner's prior written permission
+   a. Copy, adapt, translate or incorporate any part of the source code, in original or modified
+      form, into any other codebase, project, product or service. This includes rewriting it in
+      another programming language or by automated means.
+   b. Publish, distribute, sublicense, sell, rent or lend the Software or a modified version of
+      it, except in a fork made under section 1(e).
+   c. Present the Software, or any part of it, as your own work.
+   d. Remove or change this license or any copyright notice in the Software.
+
+3. Ideas and design
+   a. As a condition of this license, and to the fullest extent the law allows, you may not use
+      the Software, its source code or its documentation to create a clone of the Software or a
+      substitute that reproduces its distinctive features, design, structure or workflow.
+   b. This section does not claim ownership of general ideas, methods or common functionality,
+      and does not restrict work you create independently, without using the Software.
+
+4. Contributions
+   a. Contributions are welcome. By submitting one, you confirm that you wrote it or otherwise
+      have the right to submit it.
+   b. You keep the copyright in your contribution. You grant the Owner a perpetual, worldwide,
+      non-exclusive, irrevocable, royalty-free license to use, copy, modify, distribute,
+      sublicense and relicense it, as part of the Software or otherwise.
+   c. The Owner may accept, change or decline any contribution.
+
+5. Third-party material
+   Libraries, fonts, data and other material that belong to someone else stay under their own
+   terms. This license does not apply to them and gives you no rights in them.
+
+6. Rights this license does not affect
+   Nothing here limits rights that the law gives you and that cannot be waived, such as fair use
+   or fair dealing, or rights you have under the hosting platform's terms of service. If you
+   received an earlier version of the Software under different terms, those terms continue to
+   apply to that version.
+
+7. Termination
+   If you break these terms, your rights under this license end automatically. They are restored
+   if you stop and fix the breach within 30 days of learning of it. Otherwise you must stop using
+   the Software and delete your copies.
+
+8. No warranty and no liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+   BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NON-INFRINGEMENT. TO THE FULLEST EXTENT THE LAW ALLOWS, THE OWNER IS NOT LIABLE FOR ANY CLAIM,
+   DAMAGES OR OTHER LIABILITY ARISING FROM OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+9. Severability
+   If any part of this license cannot be enforced, it applies as far as the law allows, and the
+   rest stays in effect.
+
+To ask for permission beyond this license, contact the Owner through the repository.
